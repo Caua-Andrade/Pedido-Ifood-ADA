@@ -1,0 +1,252 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Fazendo pedido no iFood - Simulação</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { font-family: system-ui, sans-serif; background: #f5f5f5; color: #222; margin: 0; padding: 24px 16px; }
+    main { max-width: 760px; margin: 0 auto; }
+    h1 { font-size: 1.5rem; }
+    .controles { display: flex; gap: 16px; align-items: center; flex-wrap: wrap; }
+    button { background: #ea1d2c; color: #fff; border: 0; border-radius: 8px; padding: 10px 24px; font-size: 1rem; cursor: pointer; }
+    button:disabled { opacity: .5; cursor: wait; }
+    .cenario { background: #fff; border-radius: 10px; padding: 16px; margin-top: 16px; box-shadow: 0 1px 4px #0002; }
+    .cenario h2 { font-size: 1.05rem; margin: 0 0 12px; }
+    .aviso { display: flex; align-items: center; gap: 14px; padding: 18px; border-radius: 12px; border: 2px solid; font-size: 1.15rem; font-weight: 600; }
+    .aviso.sucesso { background: #ebfbee; border-color: #2f9e44; color: #1e6b30; }
+    .aviso.erro { background: #fff0f0; border-color: #e03131; color: #a51d1d; }
+    .icone { flex: none; width: 40px; height: 40px; border-radius: 50%; display: grid; place-items: center; color: #fff; font-size: 1.4rem; }
+    .sucesso .icone { background: #2f9e44; }
+    .erro .icone { background: #e03131; }
+    .tecnico { margin-top: 12px; }
+    .tecnico > summary { cursor: pointer; color: #666; font-size: .9rem; margin-bottom: 8px; }
+    .linha { border-left: 4px solid #222; padding: 6px 10px; margin-bottom: 8px; background: #fafafa; }
+    .linha.sucesso { border-color: #2f9e44; }
+    .linha.erro { border-color: #e03131; }
+    .sucesso strong { color: #2f9e44; }
+    .erro strong { color: #e03131; }
+    pre { margin: 6px 0 0; font-size: .8rem; white-space: pre-wrap; word-break: break-word; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Fazendo pedido no iFood</h1>
+
+    <div class="controles">
+      <button id="btnTestar">Fazer teste</button>
+      <label>
+        <input type="checkbox" id="chkBadRequest">
+        Simular bad request (todos os casos de erro)
+      </label>
+    </div>
+
+    <div id="resultado"></div>
+  </main>
+
+  <script>
+    // ===== Configuração =====
+    const ATRASO_MS = 300;
+
+    const TIPOS_STATUS = {
+      200: 'OK',
+      400: 'Bad Request',
+      402: 'Payment Required',
+      404: 'Not Found',
+      409: 'Conflict',
+      500: 'Internal Server Error',
+      503: 'Service Unavailable'
+    };
+
+    const esperar = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+    // Monta uma Response igual à que o fetch real devolveria
+    function responder(status, corpo) {
+      return new Response(JSON.stringify(corpo), {
+        status,
+        statusText: TIPOS_STATUS[status],
+        headers: { 'Content-Type': 'application/json' }
+      });
+    }
+
+    const sucesso = (mensagem, dados = {}) =>
+      responder(200, { sucesso: true, status: 200, tipo: TIPOS_STATUS[200], mensagem, ...dados });
+
+    const erro = (status, mensagem, detalhe, extra = {}) =>
+      responder(status, { sucesso: false, status, tipo: TIPOS_STATUS[status], mensagem, detalhe, ...extra });
+
+    // ===== Servidores simulados (um para cada caixa do diagrama) =====
+    const rotas = {
+      // iFood app: orquestra todo o fluxo
+      'POST /ifood/pedidos': async (pedido, falha, log) => {
+        if (!pedido.clienteId || !pedido.restauranteId || !pedido.itens?.length) {
+          return erro(400, 'pedido cancelado', 'Dados inválidos: informe cliente, restaurante e ao menos 1 item.', {
+            motivo: 'Pedido cancelado por dados incompletos.'
+          });
+        }
+
+        const etapas = [
+          ['Api pagamento', '/pagamento', 'Pedido cancelado por erro no pagamento.'],
+          ['Sistema restaurante', '/restaurante/pedidos', 'Pedido cancelado porque o restaurante está indisponível.'],
+          ['Api de dados', '/api-dados/pedidos', 'Pedido cancelado por erro ao registrar o pedido.']
+        ];
+
+        for (const [destino, url, motivo] of etapas) {
+          const resposta = await requisitar('iFood app', destino, url, pedido, falha, log);
+
+          if (!resposta.ok) {
+            const causa = await resposta.json();
+            return erro(resposta.status, 'pedido cancelado', causa.detalhe, {
+              motivo,
+              origemDoErro: destino,
+              erroOriginal: causa.mensagem
+            });
+          }
+        }
+
+        return sucesso('pedido realizado', {
+          motivo: 'Pedido realizado com sucesso!',
+          pedidoId: pedido.pedidoId
+        });
+      },
+
+      // Api de dados: grava o pedido no banco
+      'POST /api-dados/pedidos': async (pedido, falha, log) => {
+        if (falha === 'api') {
+          return erro(500, 'erro api', 'Falha interna na API de dados.');
+        }
+
+        const resposta = await requisitar('Api de dados', 'banco de dados', '/banco/pedidos', pedido, falha, log);
+
+        if (!resposta.ok) {
+          const causa = await resposta.json();
+          return erro(resposta.status, 'erro api', causa.detalhe);
+        }
+
+        return sucesso('ok');
+      },
+
+      'POST /banco/pedidos': async (pedido, falha) => {
+        if (falha === 'rede') {
+          return erro(503, 'erro de rede', 'Não foi possível conectar ao banco de dados.');
+        }
+        return sucesso('pedido registrado', { pedidoId: pedido.pedidoId });
+      },
+
+      'POST /restaurante/pedidos': async (pedido, falha) => {
+        if (falha === 'restaurante') {
+          return erro(409, 'indisponível', 'O restaurante não pode aceitar o pedido no momento.');
+        }
+        return sucesso('aceito', { tempoEstimadoMin: 40 });
+      },
+
+      'POST /pagamento': async (pedido, falha) => {
+        if (falha === 'pagamento') {
+          return erro(402, 'erro no pag', 'Pagamento recusado pela operadora.');
+        }
+        return sucesso('feito', { valorPago: pedido.total });
+      }
+    };
+
+    // ===== "fetch" simulado: registra a ida (request) e a volta (response) =====
+    async function requisitar(origem, destino, url, pedido, falha, log) {
+      log('', `${origem} → ${destino}`, `POST ${url}`, pedido);
+      await esperar(ATRASO_MS);
+
+      const rota = rotas[`POST ${url}`];
+      const resposta = rota
+        ? await rota(pedido, falha, log)
+        : erro(404, 'rota não encontrada', `Não existe a rota ${url}.`);
+
+      const corpo = await resposta.clone().json();
+      log(
+        resposta.ok ? 'sucesso' : 'erro',
+        `${destino} → ${origem}`,
+        `${resposta.status} ${resposta.statusText}: ${corpo.mensagem}`,
+        corpo
+      );
+
+      return resposta;
+    }
+
+    // ===== Casos de teste =====
+    const pedidoValido = {
+      pedidoId: 'PED-1001',
+      clienteId: 'CLI-42',
+      restauranteId: 'REST-7',
+      itens: [{ nome: 'X-Burger', quantidade: 1, preco: 29.9 }],
+      total: 29.9
+    };
+
+    const casoSucesso = { nome: 'Pedido com sucesso', falha: null, pedido: pedidoValido };
+
+    const casosErro = [
+      { nome: 'Bad request (pedido sem itens)', falha: null, pedido: { ...pedidoValido, itens: [] } },
+      { nome: 'Erro de rede no banco de dados', falha: 'rede', pedido: pedidoValido },
+      { nome: 'Erro na API de dados', falha: 'api', pedido: pedidoValido },
+      { nome: 'Restaurante indisponível', falha: 'restaurante', pedido: pedidoValido },
+      { nome: 'Erro no pagamento', falha: 'pagamento', pedido: pedidoValido }
+    ];
+
+    // ===== Interface =====
+    const botao = document.getElementById('btnTestar');
+    const checkbox = document.getElementById('chkBadRequest');
+    const resultado = document.getElementById('resultado');
+
+    function criar(tag, texto, classe) {
+      const elemento = document.createElement(tag);
+      if (texto) elemento.textContent = texto;
+      if (classe) elemento.className = classe;
+      return elemento;
+    }
+
+    // Mensagem final para o cliente: só o motivo, sem código de erro
+    function mostrarAviso(aviso, deuCerto, motivo) {
+      aviso.className = `aviso ${deuCerto ? 'sucesso' : 'erro'}`;
+      const icone = criar('span', deuCerto ? '✓' : '✕', 'icone');
+      icone.setAttribute('aria-hidden', 'true');
+      aviso.replaceChildren(icone, criar('span', motivo));
+    }
+
+    async function executarCaso(caso) {
+      const bloco = criar('section', '', 'cenario');
+      bloco.append(criar('h2', caso.nome));
+      resultado.append(bloco);
+
+      const aviso = criar('div', 'Processando seu pedido...');
+      aviso.setAttribute('role', 'status');
+      const tecnico = criar('details', '', 'tecnico');
+      tecnico.append(criar('summary', 'Detalhes técnicos (para o desenvolvedor)'));
+      bloco.append(aviso, tecnico);
+
+      const log = (classe, caminho, titulo, dados) => {
+        const linha = criar('div', '', `linha ${classe}`);
+        const detalhes = criar('details');
+        detalhes.append(criar('summary', 'ver JSON'), criar('pre', JSON.stringify(dados, null, 2)));
+        linha.append(criar('div', caminho), criar('strong', titulo), detalhes);
+        tecnico.append(linha);
+        console.log(caminho, titulo, dados);
+      };
+
+      const resposta = await requisitar('Cliente', 'iFood app', '/ifood/pedidos', caso.pedido, caso.falha, log);
+      const { motivo } = await resposta.json();
+      mostrarAviso(aviso, resposta.ok, motivo);
+    }
+
+    botao.addEventListener('click', async () => {
+      botao.disabled = checkbox.disabled = true;
+      resultado.replaceChildren();
+
+      try {
+        const casos = checkbox.checked ? casosErro : [casoSucesso];
+        for (const caso of casos) {
+          await executarCaso(caso);
+        }
+      } finally {
+        botao.disabled = checkbox.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>
